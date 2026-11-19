@@ -6,7 +6,8 @@ Fires ONE yield per episode after the scene-ready goal gate opens:
   1. Isaac initializes character animation graphs and publishes the current episode id on
      /isaac/scene_ready. RobotManager validates the local costmap and sensor TFs, then
      publishes the final episode id on /scene_ready and both goals are released.
-  2. Wait until Nav2 accepts the original robot goal and publishes a fresh global plan.
+  2. Wait until Nav2 has attempted the original robot goal (accepted/executing or a terminal
+     planner result). A legal global plan is not required.
   3. Pause Isaac -> request a snapshot -> the orchestrator's LLM picks a yield goal Y
      and drives there.
   4. Done for this episode. The orchestrator owns the rest of the flow (arrival at Y,
@@ -34,12 +35,10 @@ THE READINESS CONJUNCTION (all must hold simultaneously)
                     graphs, the fresh local costmap and local sensor TF origins are ready.
     goal            a goal_pose arrived for THIS episode. Implicitly strong: the
                     publisher already waited for sim tick + fresh odom TF + pose sync.
-    nav accepted    navigate_to_pose status is ACCEPTED/EXECUTING -> bt_navigator and
-                    both costmaps are up and chewing on our goal.
-    global plan     a non-empty planner /plan arrived AFTER the goal. This is the
-                    load-bearing one: it is the proof the planner really produced a path.
-                    Resets that fail (TF extrapolation, "costmap timed out") never get
-                    here, so they simply never trigger instead of burning an LLM call.
+    nav attempted   navigate_to_pose reached an ACTIVE or terminal state for this goal.
+                    This is the signal that bt_navigator/costmaps/planner have consumed
+                    the current goal, regardless of whether a legal path was produced.
+                    A planner failure is just as valid an attempt as a successful /plan.
     robot TF        map->base_link resolvable.
 Usage:
     cd /opt/arena_ws && source src/Arena/_meta/tools/source
@@ -75,8 +74,8 @@ ROBOT = os.environ.get("ARENA_ROBOT", "").strip() or "Ai2_Bot2"
 NS = f"/task_generator_node/{ROBOT}"
 BASE_FRAME = f"{ROBOT}/base_link"
 
-# Scene settling happens before either goal is released. Once the fresh global plan arrives,
-# pause on the next short poll instead of adding another window during which the robot can move.
+# Scene settling happens before either goal is released. Once the planner has attempted this
+# goal, pause on the next short poll instead of adding another window during which the robot can move.
 CHECK_PERIOD_SEC = 0.05
 # Match NavFn's configured goal tolerance, with one global-costmap cell of slack.
 PLAN_GOAL_TOLERANCE = 1.1
@@ -101,6 +100,7 @@ class ProactiveYieldingTrigger(Node):
         self._goal_msg: PoseStamped | None = None
         self._plan_ok = False       # fresh full planner path seen after the goal
         self._nav_active = False    # navigate_to_pose ACCEPTED/EXECUTING
+        self._nav_attempted = False # any ACTIVE/terminal nav state seen for this goal
         self._sim_running = False   # Isaac unpaused
         self._scene_ready_episode: int | None = None
 
@@ -163,6 +163,7 @@ class ProactiveYieldingTrigger(Node):
             # A new goal invalidates the previous plan: the next plan must arrive AFTER
             # this goal, so the last episode's path is never accepted as evidence.
             self._plan_ok = False
+            self._nav_attempted = False
             # task_reset is now latched. Never invent an episode id from a goal;
             # the matching episode and scene-ready state may arrive on later callbacks.
         self.get_logger().info(
@@ -203,6 +204,8 @@ class ProactiveYieldingTrigger(Node):
         last = next(reversed(list(msg.status_list)), None)
         self._nav_active = (
             last is not None and last.status in _NAV_ACTIVE_STATUSES)
+        if last is not None and last.status != GoalStatus.STATUS_UNKNOWN:
+            self._nav_attempted = True
 
     def _cb_sim_running(self, msg: Bool):
         self._sim_running = bool(msg.data)
@@ -217,6 +220,7 @@ class ProactiveYieldingTrigger(Node):
             self._goal_msg = None
             self._plan_ok = False
         self._nav_active = False
+        self._nav_attempted = False
         self._episode = int(msg.data)
         self._scene_ready_episode = None
         self._triggering = False
@@ -242,7 +246,7 @@ class ProactiveYieldingTrigger(Node):
         """
         with self._lock:
             have_goal = self._goal_msg is not None
-            have_plan = self._plan_ok
+            have_nav_attempt = self._nav_attempted
         missing = []
         if not self._sim_running:
             missing.append("sim-paused")
@@ -250,10 +254,8 @@ class ProactiveYieldingTrigger(Node):
             missing.append("scene-not-ready")
         if not have_goal:
             missing.append("no-goal")
-        if not self._nav_active:
-            missing.append("nav-idle")
-        if not have_plan:
-            missing.append("no-global-plan")
+        if not have_nav_attempt:
+            missing.append("nav-not-attempted")
         if xy is None:
             missing.append("no-robot-TF")
         return missing
@@ -300,7 +302,7 @@ class ProactiveYieldingTrigger(Node):
             return
 
         self.get_logger().warn(
-            f"YIELD TRIGGERED | episode #{self._episode} scene ready + fresh global plan "
+            f"YIELD TRIGGERED | episode #{self._episode} scene ready + nav planner attempt "
             "| -> proactive replan")
         self._fired_episode = self._episode
         self._triggering = True

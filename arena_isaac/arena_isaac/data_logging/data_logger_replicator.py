@@ -885,7 +885,7 @@ class DataLoggerReplicator:
             # self.json_write_points(points, sim_time, frame_id="jackal/base_link")
 
             # === Confirm buffer increased ===
-            if len(self.param_buffer) % 50 == 0:
+            if len(self.param_buffer) % 10 == 0:
                 sys.stderr.write(f"✓ Captured frames: {len(self.param_buffer)}\n")
                 sys.stderr.flush()
 
@@ -969,20 +969,35 @@ class DataLoggerReplicator:
 
     @staticmethod
     def _next_episode_idx(data_dir):
-        """Highest episode_XXXXXX.json in data_dir, plus one (0 if none).
+        """Highest episode index already present, plus one (0 if none).
 
-        Lets a second run of the same --world append instead of clobbering, since the
-        world dir has no timestamp level to keep runs apart.
+        With --keep-src, raw episode_XXXXXX.json files remain and are enough. When
+        postprocessing deletes them, the converted data/chunk-*/episode_XXXXXX.parquet
+        files must also be counted, otherwise a later collection would restart at zero
+        and overwrite already converted episodes.
         """
         try:
             names = os.listdir(data_dir)
         except OSError:
             return 0
-        indices = [
-            int(m.group(1))
-            for m in (re.match(r"episode_(\d+)\.json$", n) for n in names)
-            if m
-        ]
+        indices = set()
+        for name in names:
+            m = re.match(r"episode_(\d+)\.json$", name)
+            if m:
+                indices.add(int(m.group(1)))
+                continue
+
+            chunk_dir = os.path.join(data_dir, name)
+            if not (name.startswith("chunk-") and os.path.isdir(chunk_dir)):
+                continue
+            try:
+                chunk_names = os.listdir(chunk_dir)
+            except OSError:
+                continue
+            for chunk_name in chunk_names:
+                pm = re.match(r"episode_(\d+)\.parquet$", chunk_name)
+                if pm:
+                    indices.add(int(pm.group(1)))
         return max(indices) + 1 if indices else 0
 
     def save_episode(self):

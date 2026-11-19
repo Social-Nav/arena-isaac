@@ -8,7 +8,8 @@ This is Stage 2 of the data pipeline:
 Reads RGB preview videos (mp4), calls Gemini VLM to generate navigation instructions,
 deduplicates them into tasks, and writes meta/tasks.jsonl and meta/episodes.jsonl.
 For fixed social-interaction datasets, an instruction can instead be selected directly
-by name from a YAML config without reading video content or calling the VLM.
+by name from a YAML config without reading video content or calling the VLM. Episodes
+are then discovered from converted parquet files rather than preview videos.
 
 Usage:
     python batch_instructions.py \\
@@ -43,9 +44,9 @@ except ImportError:  # run as a plain script rather than a package module
 # ========================================
 
 MODEL = "gemini-3.1-pro-preview"
-DMX_BASE_URL = os.environ.get("DMX_BASE_URL", "https://llmapi.roboscience.xyz").rstrip("/")
-API_URL = f"{DMX_BASE_URL}/v1beta/models/{MODEL}:generateContent"
-API_KEY = os.environ.get("DMX_API_KEY", "") or os.environ.get("API_KEY", "")
+BASE_URL = os.environ.get("URL", "https://llmapi.roboscience.xyz/v1").strip().rstrip("/").removesuffix("/v1")
+API_URL = f"{BASE_URL}/v1beta/models/{MODEL}:generateContent"
+API_KEY = os.environ.get("API_KEY", "")
 
 SOCIAL_INTERACTION_TYPES = (
     "following_human",
@@ -271,6 +272,49 @@ def discover_episodes(scene_path):
                 length = max(frames) + 1 if frames else 0
 
             episodes[ep_id] = (length, video_path)
+
+    return episodes
+
+
+def discover_episodes_from_parquet(scene_path):
+    """Find converted episodes from ``data/chunk-*/episode_XXXXXX.parquet``.
+
+    Used for fixed/pre-generated instruction assignment, which never reads video
+    content. Parquet row counts are authoritative, so the returned length can be
+    written directly into episodes.jsonl.
+
+    Returns:
+        Dict {episode_index: (length, None)}
+    """
+    data_root = os.path.join(scene_path, "data")
+    if not os.path.isdir(data_root):
+        raise FileNotFoundError(f"No data/ dir in {scene_path}")
+
+    chunk_dirs = sorted(
+        os.path.join(data_root, d)
+        for d in os.listdir(data_root)
+        if d.startswith("chunk-") and os.path.isdir(os.path.join(data_root, d))
+    )
+    if not chunk_dirs:
+        raise FileNotFoundError(
+            f"No data/chunk-*/ in {scene_path}. Run process_raw_to_dataset.py first."
+        )
+
+    pattern = re.compile(r"episode_(\d+)\.parquet$")
+    episodes = {}
+    for chunk_dir in chunk_dirs:
+        for f in sorted(os.listdir(chunk_dir)):
+            m = pattern.match(f)
+            if not m:
+                continue
+            ep_id = int(m.group(1))
+            parquet_path = os.path.join(chunk_dir, f)
+            try:
+                length = pq.read_metadata(parquet_path).num_rows
+            except Exception as e:  # noqa: BLE001
+                print(f"    WARN could not read {parquet_path}: {e}", file=sys.stderr)
+                continue
+            episodes[ep_id] = (length, None)
 
     return episodes
 
@@ -578,8 +622,12 @@ def print_summary(tally, cfg):
 
     if not tally:
         print("No annotatable worlds found under --data-path.")
-        print(f"  Expected <world>/videos/chunk-*/preview/episode_*_rgb.mp4 under {cfg.data_path}")
-        print("  Run process_raw_to_dataset.py first -- it writes those previews.")
+        if cfg.use_vlm:
+            print(f"  Expected <world>/videos/chunk-*/preview/episode_*_rgb.mp4 under {cfg.data_path}")
+            print("  Run process_raw_to_dataset.py first -- it writes those previews.")
+        else:
+            print(f"  Expected <world>/data/chunk-*/episode_XXXXXX.parquet under {cfg.data_path}")
+            print("  Run process_raw_to_dataset.py first to convert the raw data.")
         return
 
     gen = reuse = fail = eps = 0
@@ -674,9 +722,13 @@ def main():
         print(f"Processing scene: {scene_name}")
         print(f"{'='*60}")
 
-        # Discover episodes from preview videos
+        # Preview videos are only required by the VLM path. Fixed or pre-generated
+        # instructions can be assigned directly from the converted parquet layout.
         try:
-            episodes = discover_episodes(scene)
+            if cfg.use_vlm:
+                episodes = discover_episodes(scene)
+            else:
+                episodes = discover_episodes_from_parquet(scene)
         except FileNotFoundError as e:
             print(f"[SKIP] {e}")
             continue

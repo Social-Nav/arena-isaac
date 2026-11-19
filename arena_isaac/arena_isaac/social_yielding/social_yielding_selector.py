@@ -41,12 +41,13 @@ import requests
 
 
 # ========================================
-# Configuration  (edit before running)
+# Configuration (loaded from the workspace .env at launch)
 # ========================================
 
-# GPT-5.4 vision via the DMXAPI gateway, Responses API (/v1/responses).
-MODEL = "gpt-5.6-terra"
-API_URL = "https://llmapi.roboscience.xyz/v1/responses"
+# URL is the gateway base, e.g. https://www.dmxapi.cn/v1. The gateway must
+# support the Responses API payload used below.
+MODEL = os.environ.get("SOCIAL_YIELDING_MODEL", "gpt-5.6-terra").strip() or "gpt-5.6-terra"
+API_URL = f"{os.environ.get('URL', 'https://llmapi.roboscience.xyz/v1').strip().rstrip('/').removesuffix('/v1')}/v1/responses"
 # Read the DMXAPI key from the environment; never hard-code it in source.
 #   export API_KEY=sk-...
 API_KEY = os.environ.get("API_KEY", "")

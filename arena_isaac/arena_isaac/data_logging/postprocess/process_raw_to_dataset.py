@@ -2,7 +2,7 @@
 """Unified pipeline: convert raw npy to PNG/parquet, compute pixel goals, write meta.
 
 Combines raw_data_convert.py and gen_pixel_goal_labels.py into one pass:
-  1. Load npy chunks → write RGB/depth PNGs + RGB preview mp4
+  1. Load npy chunks → write RGB/depth PNGs + optional RGB preview mp4
   2. Compute pixel goals in memory (no PNG re-read)
   3. Write labeled parquet with action/pose/goal columns
   4. Write meta/ (info.json, tasks.jsonl, episodes.jsonl, episodes_stats.jsonl)
@@ -20,6 +20,9 @@ Usage:
     # One world:
     python process_raw_to_dataset.py --data-path src/social_gen/traj_data/grscenes/grscenes_1
 
+    # Fixed human-interaction dataset (no preview MP4 / no ffmpeg required):
+    python process_raw_to_dataset.py --data-path src/social_gen/traj_data/grscenes/grscenes_1 --skip-video
+
 Re-runnable: an episode whose raw npy are gone is already converted and is skipped, so
 pointing this at the root repeatedly only picks up new data. It ends with a per-world
 summary and, on failure, names the episode and the reason.
@@ -35,6 +38,7 @@ import subprocess
 import sys
 import traceback
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from pathlib import Path
 
 
 def resolve_data_path(path):
@@ -109,10 +113,19 @@ def _read_robot_scale(model=None):
         candidates.append(os.path.join(get_package_share_directory("arena_robots"), rel))
     except Exception:
         pass
-    # source tree: .../Arena/arena_isaac/arena_isaac/arena_isaac/data_logging/postprocess
-    here = os.path.dirname(os.path.abspath(__file__))
-    arena = os.path.abspath(os.path.join(here, *([os.pardir] * 5)))
-    candidates.append(os.path.join(arena, "arena_robots", "arena_robots", rel))
+    # Source-tree fallback. The script may be run from the full Arena tree or copied to a
+    # standalone postprocess directory on a server, so do not assume a fixed directory depth.
+    # ARENA_ROBOTS_ROOT can point directly to the package root when the layout is custom.
+    robots_root = os.environ.get("ARENA_ROBOTS_ROOT")
+    if robots_root:
+        candidates.append(os.path.join(os.path.expanduser(robots_root), rel))
+
+    here = os.path.abspath(os.path.dirname(__file__))
+    for parent in (here, *Path(here).parents):
+        candidates.extend((
+            os.path.join(str(parent), "arena_robots", "arena_robots", rel),
+            os.path.join(str(parent), "arena_robots", rel),
+        ))
 
     for path in candidates:
         if not os.path.isfile(path):
@@ -559,7 +572,7 @@ def process_episode(ep_dir, ep_id, video_chunk, data_chunk, task_index, cfg, raw
     extrinsics = np.stack([as_4x4(p["observation.camera_state"]) for p in params_list])
 
     # 2. Write images. rgb and depth go to sibling dirs named for the camera setting, with
-    # the rgb preview mp4 alongside them:
+    # the rgb preview mp4 alongside them when preview generation is enabled:
     #   videos/chunk-XXX/observation.images.rgb.132cm_30deg/
     #   videos/chunk-XXX/observation.images.depth.132cm_30deg/
     #   videos/chunk-XXX/preview/episode_XXXXXX_rgb.mp4
@@ -571,7 +584,8 @@ def process_episode(ep_dir, ep_id, video_chunk, data_chunk, task_index, cfg, raw
 
     n_rgb = write_rgb_images(rgb_frames, rgb_dir, ep_id)
     n_depth = write_depth_pngs(depth_frames, depth_dir, ep_id, cfg.depth_scale)
-    write_preview(rgb_frames, preview_dir, ep_id, "rgb", cfg.fps)
+    if not cfg.skip_video:
+        write_preview(rgb_frames, preview_dir, ep_id, "rgb", cfg.fps)
 
     # Verify images were written (labeling below depends on them being on disk for training)
     first_depth_png = os.path.join(depth_dir, f"episode_{ep_id:06d}_0.{DEPTH_EXT}")
@@ -1303,9 +1317,9 @@ def main():
     p.add_argument(
         "--fwd-speed-thresh",
         type=float,
-        default=0.05,
+        default=0.1,
         help="minimum forward SPEED in m/s to label a frame FORWARD rather than STOP; "
-             "converted to a per-frame distance with --fps (default 0.05 m/s)",
+             "converted to a per-frame distance with --fps (default 0.1 m/s)",
     )
     p.add_argument(
         "--fwd-thresh",
@@ -1318,9 +1332,9 @@ def main():
     p.add_argument(
         "--yaw-speed-thresh-deg",
         type=float,
-        default=8.0,
+        default=15.0,
         help="minimum turn RATE in deg/s to label a frame TURN_LEFT/TURN_RIGHT; converted to a "
-             "per-frame angle with --fps (default 8 deg/s). Replaces the frame-rate dependent "
+             "per-frame angle with --fps (default 15 deg/s). Replaces the frame-rate dependent "
              "--yaw-thresh-deg, whose 5 deg/FRAME default needed 150 deg/s -- about 1.7x the "
              "robot's own 86 deg/s ceiling -- so TURN was never emitted at 30 fps.",
     )
@@ -1364,7 +1378,7 @@ def main():
         action="store_true",
         help="set if depth stores radial distance (distance_to_camera) instead of z-depth (distance_to_image_plane)",
     )
-    p.add_argument("--fps", type=float, default=30.0, help="capture rate (fps)")
+    p.add_argument("--fps", type=float, default=3.0, help="capture rate (fps)")
     p.add_argument("--robot-type", default="social_gen", help="robot_type field in info.json")
     p.add_argument(
         "--instructions",
@@ -1380,6 +1394,12 @@ def main():
              "also what makes a later rerun skip it. The raw data cannot be regenerated "
              "without re-running Isaac, so deletion is gated on the parquet reading back with "
              "the expected row count.",
+    )
+    p.add_argument(
+        "--skip-video",
+        action="store_true",
+        help="skip RGB preview MP4 generation and its ffmpeg requirement. RGB/depth frame "
+             "images, parquet labels, and meta files are still written.",
     )
     p.add_argument("--workers", type=int, default=1, help="parallel workers (currently unused, TODO)")
     cfg = p.parse_args()

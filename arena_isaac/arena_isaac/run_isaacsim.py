@@ -448,6 +448,33 @@ from arena_isaac.data_logging.data_logger_replicator import DataLoggerReplicator
 import signal
 
 
+def _arena_workspace_paths() -> tuple[Path, Path, Path]:
+    """Resolve Arena/, workspace src/, and workspace root from this source file."""
+    arena_dir = Path(__file__).resolve()
+    while arena_dir.name != "Arena" and arena_dir.parent != arena_dir:
+        arena_dir = arena_dir.parent
+    if arena_dir.name != "Arena":
+        raise RuntimeError("Could not locate the Arena source tree")
+    return arena_dir, arena_dir.parent, arena_dir.parent.parent
+
+
+def _dataset_output_root() -> str:
+    """Return the dataset root used by the world-based data logger.
+
+    ARENA_DATASET_ROOT is an optional override. Absolute values are used as-is;
+    relative values are resolved against the workspace root, matching the path
+    semantics used by collect_worlds_sequentially.sh.
+    """
+    _arena_dir, src_dir, workspace_dir = _arena_workspace_paths()
+    configured = os.environ.get("ARENA_DATASET_ROOT", "").strip()
+    if configured:
+        configured_path = Path(configured).expanduser()
+        if not configured_path.is_absolute():
+            configured_path = workspace_dir / configured_path
+        return str(configured_path)
+    return str(src_dir / "social_gen" / "traj_data" / "grscenes")
+
+
 def _resolve_data_logger_prim_paths(robot_model: str) -> tuple[str, str, str] | None:
     """Read data logger USD prim paths from arena_robots/robots/<model>/model_params.yaml.
 
@@ -637,13 +664,9 @@ def main(args=None):
         back to Arena/collected_data, matching the logger's legacy layout (which
         puts its own timestamped session dir under there).
         """
-        _p = Path(__file__).resolve()
-        while _p.name != 'Arena' and _p.parent != _p:
-            _p = _p.parent
         if world_name:
-            # social_gen sits next to Arena/ in the workspace src/ dir -- hence _p.parent.
-            return str(_p.parent / 'social_gen' / 'traj_data' / 'grscenes' / world_name)
-        return str(_p / 'collected_data')
+            return str(Path(_dataset_output_root()) / world_name)
+        return str(_arena_workspace_paths()[0] / 'collected_data')
 
 
     if enable_logging:
@@ -874,20 +897,15 @@ def main(args=None):
                         if frame_step_counter % 50 == 0:
                             if is_prim_path_valid(target_camera_path):
                                 try:
-                                    _p = Path(__file__).resolve()
-                                    while _p.name != 'Arena' and _p.parent != _p:
-                                        _p = _p.parent
-                                    # Datasets live in the social_gen package, which sits
-                                    # next to Arena/ in the workspace src/ dir -- hence
-                                    # _p.parent. Layout is
-                                    #   social_gen/traj_data/grscenes/<world>/{data,meta,videos}/
+                                    # World-based layout is
+                                    #   <dataset-root>/<world>/{data,meta,videos}/.
                                     # With no --world we fall back to Arena/collected_data
                                     # and the logger's timestamped-session layout.
                                     if world_name:
-                                        _output_dir = str(
-                                            _p.parent / 'social_gen' / 'traj_data' / 'grscenes')
+                                        _output_dir = _dataset_output_root()
                                     else:
-                                        _output_dir = str(_p / 'collected_data')
+                                        _output_dir = str(
+                                            _arena_workspace_paths()[0] / 'collected_data')
 
                                     logger = data_logger_replicator_cls(
                                         camera_prim_path=target_camera_path,
@@ -900,10 +918,10 @@ def main(args=None):
                                         # any other model.
                                         robot_name=robot_name,
                                         # Dataset capture rate in sim time. Matches
-                                        # process_raw_to_dataset.py's default --fps 30;
+                                        # process_raw_to_dataset.py's default --fps 3;
                                         # change both together or preview mp4 playback
                                         # speed drifts from sim time.
-                                        fps=30,
+                                        fps=3,
                                         # Selects the dataset dir: one world, one dataset.
                                         world=world_name,
                                     )
