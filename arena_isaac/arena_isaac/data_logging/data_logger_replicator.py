@@ -1,4 +1,5 @@
 import omni.replicator.core as rep
+import carb
 import numpy as np
 # === ROBUST AUTO-FIX FOR PANDAS ===
 # import sys, subprocess, pkgutil, os, site
@@ -541,10 +542,12 @@ class DataLoggerReplicator:
             
         child_paths.sort()
         temp_list = []
+        self._pedestrian_stage_paths = []
         
         for ped_path in child_paths:
             if ped_path.endswith("_lidar_proxy"):
                 continue
+            self._pedestrian_stage_paths.append(ped_path)
             # Recursively find node with animated motion
             bone_path = self.find_bone_root_recursive(get_prim_at_path(ped_path))
             
@@ -553,9 +556,11 @@ class DataLoggerReplicator:
                 temp_list.append(XFormPrim(bone_path))
                 sys.stderr.write(f"\n✅ Successfully bound dynamic node: {bone_path}\n")
             else:
-                # If bone root not found, bind to Pedestrian_x to keep data flowing
-                temp_list.append(XFormPrim(ped_path))
-                sys.stderr.write(f"\n❌ Using root node as fallback: {ped_path}\n")
+                # DH characters do not have RL_BoneRoot. Their outer USD root is
+                # STATIC even when the animation graph moves the rendered skeleton.
+                # Read the live graph transform below; never substitute HuNav commands.
+                temp_list.append(None)
+                sys.stderr.write(f"\n✅ Bound animation-graph pose: {ped_path}\n")
 
         self.pedestrian_prims = temp_list
 
@@ -696,16 +701,27 @@ class DataLoggerReplicator:
             # return {"none": [0.0] * 16}, sim_time
         
         curr_peds_dict = {}
+        self.pedestrian_pose_sources = {}
         for i, xform_prim in enumerate(self.pedestrian_prims):
             label = f"p_{i+1}"
-            
-            # Get pose (new XformPrim batched API: get_world_poses returns wp.array)
-            positions, orientations = xform_prim.get_world_poses()
-            position = np.asarray(positions.numpy()[0])
-            orientation = np.asarray(orientations.numpy()[0])
-            
-            # Quaternion [x, y, z, w] to rotation matrix
-            r = R.from_quat([orientation[1], orientation[2], orientation[3], orientation[0]])
+            if xform_prim is None:
+                from pedestrian.simulator.logic.people_manager import PeopleManager
+                person = PeopleManager.get_people_manager().get_person(self._pedestrian_stage_paths[i])
+                if person is None or not person.animation_ready:
+                    raise RuntimeError(f'Animation graph not ready for {self._pedestrian_stage_paths[i]}')
+                position = carb.Float3(0., 0., 0.)
+                orientation = carb.Float4(0., 0., 0., 1.)
+                person.character_graph.get_world_transform(position, orientation)
+                position = np.array([position[0], position[1], position[2]], dtype=float)
+                r = R.from_quat([orientation.x, orientation.y, orientation.z, orientation.w])
+                self.pedestrian_pose_sources[label] = 'animation_graph_world_transform'
+            else:
+                # Preserve the existing classic-character pose convention.
+                positions, orientations = xform_prim.get_world_poses()
+                position = np.asarray(positions.numpy()[0])
+                orientation = np.asarray(orientations.numpy()[0])
+                r = R.from_quat([orientation[1], orientation[2], orientation[3], orientation[0]])
+                self.pedestrian_pose_sources[label] = 'RL_BoneRoot_world_transform'
             rotation_matrix = r.as_matrix()
             
             # Build 4x4 matrix
@@ -866,6 +882,7 @@ class DataLoggerReplicator:
                 "observation.camera_intrin": intrinsics_list,
                 "observation.camera_state": pose_list,
                 "observation.peds_state": curr_ped_pos,
+                "observation.peds_pose_source": dict(getattr(self, 'pedestrian_pose_sources', {})),
             })
             
             # Save MCAP
