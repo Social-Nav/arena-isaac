@@ -1503,6 +1503,10 @@ def main():
             f"\n  python annotate_with_instructions.py --data-path {cfg.data_path} --use-vlm"
         )
 
+    # Keep processing other episodes, but do not let batch callers mark a world
+    # complete when any conversion failed. Failed raw inputs remain retryable.
+    return 1 if any(report.failed for report in reports) else 0
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
